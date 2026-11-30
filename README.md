@@ -249,6 +249,10 @@ jerrycan is built by one developer and a fleet of agents. Sponsorship pays for t
 <a href="https://github.com/sponsors/backant-io"><img src="https://img.shields.io/badge/GitHub%20Sponsors-sponsor%20jerrycan-EA4AAA?logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"></a>
 <a href="https://buymeacoffee.com/sorcecoder"><img src="https://img.shields.io/badge/Buy%20me%20a%20coffee-sorcecoder-FFDD00?logo=buymeacoffee&logoColor=black" alt="Buy Me a Coffee"></a>
 
+## Agent Office
+
+We also build [Agent Office](https://agentofficehq.com): AI employees for every department.
+
 ## License
 
 Licensed under the [MIT License](LICENSE-MIT).
