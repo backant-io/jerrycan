@@ -3,14 +3,19 @@
 //! mappers; this stage only sees `public` tables the caller passes in.
 
 use super::gaps::{GapItem, GapKind, Severity};
-use super::pgmodel::{FkAction, PgDatabase, PgTable};
+use super::pgmodel::{FkAction, PgDatabase, PgFk, PgTable};
 use super::typemap::{MappedType, map_pg_type};
 use crate::platform::design::{BelongsTo, Design, Entity, Field, FieldType, OnDelete};
+use std::collections::{BTreeMap, BTreeSet};
 
 pub struct BuildResult {
     /// (source "schema.table", entity) — table key kept for seeding + grouping.
     pub entities: Vec<(String, Entity)>,
     pub gaps: Vec<GapItem>,
+    /// table key → (source column → entity column) for every column the entity
+    /// renamed: a primary key becomes the entity key `id`, and a foreign key to a
+    /// renamed key becomes `{target}_id`. The seed maps CSV headers through this.
+    pub renames: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 const IRREGULAR: &[(&str, &str)] = &[
@@ -68,15 +73,66 @@ pub fn build_entities_filtered(
 ) -> BuildResult {
     let mut entities = Vec::new();
     let mut gaps = Vec::new();
+    let mut renames = BTreeMap::new();
     for (key, table) in &db.tables {
         if !key.starts_with("public.") || exclude.contains(key) {
             continue;
         }
-        if let Some(entity) = build_one(key, table, db, &mut gaps) {
+        if let Some((entity, table_renames)) = build_one(key, table, db, &mut gaps) {
+            if !table_renames.is_empty() {
+                renames.insert(key.clone(), table_renames);
+            }
             entities.push((key.clone(), entity));
         }
     }
-    BuildResult { entities, gaps }
+    BuildResult {
+        entities,
+        gaps,
+        renames,
+    }
+}
+
+/// Whether `table`'s single-column primary key can be the entity key `id` under
+/// the contract (integer/string/uuid, and no other column already named `id`).
+/// Shared by the table's own build and by the fks that point at it, so a child
+/// only follows a renamed key when the parent really becomes an entity.
+fn renamed_key_permitted(table: &PgTable, db: &PgDatabase) -> bool {
+    let [pk] = table.pk.as_slice() else {
+        return false;
+    };
+    if pk == "id"
+        || table.columns.iter().any(|c| c.name == "id")
+        || table
+            .fks
+            .iter()
+            .any(|fk| fk.columns.as_slice() == [pk.clone()])
+    {
+        return false;
+    }
+    table
+        .columns
+        .iter()
+        .find(|c| &c.name == pk)
+        .is_some_and(|c| {
+            matches!(
+                map_pg_type(&c.pg_type, &db.enums),
+                MappedType::Field {
+                    field_type: FieldType::Integer | FieldType::String | FieldType::Uuid,
+                    ..
+                }
+            )
+        })
+}
+
+/// Whether `fk` references the single primary key of a public table whose key
+/// is renamed to `id` (see [`renamed_key_permitted`]).
+fn references_renamed_key(fk: &PgFk, db: &PgDatabase) -> bool {
+    if !fk.ref_table.starts_with("public.") {
+        return false;
+    }
+    db.tables
+        .get(&fk.ref_table)
+        .is_some_and(|parent| renamed_key_permitted(parent, db) && fk.ref_columns == parent.pk)
 }
 
 fn build_one(
@@ -84,7 +140,7 @@ fn build_one(
     table: &PgTable,
     db: &PgDatabase,
     gaps: &mut Vec<GapItem>,
-) -> Option<Entity> {
+) -> Option<(Entity, BTreeMap<String, String>)> {
     if table.pk.len() > 1 {
         gaps.push(GapItem {
             kind: GapKind::UnmappedType,
@@ -101,6 +157,34 @@ fn build_one(
     let name = entity_name(&table.name);
     let mut belongs_to = Vec::new();
     let mut suppressed: Vec<String> = Vec::new();
+    // The entity key is always `id` (questions.rs, design.rs). A table keyed by
+    // another column gets that column renamed to `id` — never a synthetic id,
+    // which would renumber the rows and detach every child from its parent.
+    let key_column: Option<&str> = table
+        .pk
+        .first()
+        .map(String::as_str)
+        .filter(|pk| *pk != "id");
+    if let Some(pk) = key_column
+        && table.columns.iter().any(|c| c.name == "id")
+    {
+        gaps.push(GapItem {
+            kind: GapKind::UnmappedType,
+            source: key.to_string(),
+            location: format!("schema.sql:{}", table.line),
+            reason: format!(
+                "primary key `{pk}` would become the entity key `id`, but the table already has an `id` column"
+            ),
+            original: format!("primary key ({pk})"),
+            suggested: "rename the `id` column in the source, or model the key by hand".into(),
+            severity: Severity::Blocking,
+        });
+        return None;
+    }
+    // Column renames (source name → entity name) and one report item per rename.
+    let mut renames: BTreeMap<String, String> = BTreeMap::new();
+    let mut notes: Vec<GapItem> = Vec::new();
+    let mut derived_fks: BTreeSet<String> = BTreeSet::new();
 
     for fk in &table.fks {
         if fk.columns.len() != 1 {
@@ -114,7 +198,8 @@ fn build_one(
             FkAction::SetNull => OnDelete::SetNull,
             FkAction::Restrict => OnDelete::Restrict,
         };
-        if *column == Design::fk_column(&target) {
+        let derived = Design::fk_column(&target);
+        if *column == derived {
             // The default derivation reproduces this column exactly — un-aliased.
             belongs_to.push(BelongsTo {
                 entity: target,
@@ -142,6 +227,33 @@ fn build_one(
                 r#as: Some(alias.to_string()),
             });
             suppressed.push(column.clone());
+        } else if references_renamed_key(fk, db)
+            && !table.columns.iter().any(|c| c.name == derived)
+            && derived_fks.insert(derived.clone())
+        {
+            // The referenced key is now `id`, so this column can't keep its own
+            // name: it becomes the default relation `{snake(target)}_id` (e.g.
+            // `country_code` → `country_id`). The value is the same key, so the
+            // seeded data still points at the right parent.
+            belongs_to.push(BelongsTo {
+                entity: target.clone(),
+                on_delete,
+                r#as: None,
+            });
+            suppressed.push(column.clone());
+            notes.push(GapItem {
+                kind: GapKind::ForeignKey,
+                source: format!("{key}.{column}"),
+                location: format!("schema.sql:{}", table.line),
+                reason: format!(
+                    "foreign key `{column}` references `{}`, whose key is now the entity key `id`; the relation is kept as `belongs_to {target}` with the column `{derived}`",
+                    fk.ref_table
+                ),
+                original: format!("references {}", fk.ref_table),
+                suggested: format!("the column is now `{derived}` in the entity and the seed"),
+                severity: Severity::Advisory,
+            });
+            renames.insert(column.clone(), derived);
         } else {
             // The column can't be expressed as an alias (no `_id` suffix, or a
             // non-snake stem) — don't guess. Keep it as a plain field and document
@@ -163,6 +275,25 @@ fn build_one(
         }
     }
 
+    // A key that is also a foreign key (a 1:1 extension table) has no field to
+    // rename: it would silently get a synthetic id. Blocking, like the collision.
+    if let Some(pk) = key_column
+        && suppressed.iter().any(|c| c == pk)
+    {
+        gaps.push(GapItem {
+            kind: GapKind::UnmappedType,
+            source: key.to_string(),
+            location: format!("schema.sql:{}", table.line),
+            reason: format!(
+                "primary key `{pk}` is also a foreign key, so it cannot become the entity key `id`"
+            ),
+            original: format!("primary key ({pk})"),
+            suggested: "model the key by hand, or give the table its own surrogate id".into(),
+            severity: Severity::Blocking,
+        });
+        return None;
+    }
+
     let mut fields = Vec::new();
     for col in &table.columns {
         if suppressed.contains(&col.name) {
@@ -170,8 +301,26 @@ fn build_one(
         }
         match map_pg_type(&col.pg_type, &db.enums) {
             MappedType::Field { field_type, values } => {
+                let field_name = if key_column == Some(col.name.as_str()) {
+                    renames.insert(col.name.clone(), "id".into());
+                    notes.push(GapItem {
+                        kind: GapKind::UnmappedType,
+                        source: key.to_string(),
+                        location: format!("schema.sql:{}", table.line),
+                        reason: format!(
+                            "primary key `{}` is the entity key `id` in the generated app; its values are seeded as `id`",
+                            col.name
+                        ),
+                        original: format!("primary key ({})", col.name),
+                        suggested: "no action needed when the key values are kept; the old name is not a field".into(),
+                        severity: Severity::Advisory,
+                    });
+                    "id".to_string()
+                } else {
+                    col.name.clone()
+                };
                 fields.push(Field {
-                    name: col.name.clone(),
+                    name: field_name,
                     field_type,
                     required: col.not_null,
                     unique: col.unique,
@@ -219,7 +368,7 @@ fn build_one(
     {
         gaps.push(GapItem {
             kind: GapKind::UnmappedType,
-            source: format!("{key}.id"),
+            source: format!("{key}.{}", key_column.unwrap_or("id")),
             location: format!("schema.sql:{}", table.line),
             reason: "the id column becomes the primary key and must be integer/string/uuid".into(),
             original: format!("{:?}", id.field_type),
@@ -234,14 +383,18 @@ fn build_one(
     // name stays override-free while an irregular one round-trips exactly.
     let table = (Design::default_table_name(&name) != table.name).then(|| table.name.clone());
 
-    Some(Entity {
-        name,
-        table,
-        belongs_to,
-        public_read: false,
-        unique: vec![],
-        fields,
-    })
+    gaps.extend(notes);
+    Some((
+        Entity {
+            name,
+            table,
+            belongs_to,
+            public_read: false,
+            unique: vec![],
+            fields,
+        },
+        renames,
+    ))
 }
 
 #[cfg(test)]

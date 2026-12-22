@@ -730,6 +730,7 @@ fn emit_from_db(
             export,
             &db,
             &entity_by_table,
+            &build.renames,
             det.membership_table.as_deref(),
             tenant_entity.as_deref(),
             opts.bulk_threshold,
@@ -856,6 +857,7 @@ fn write_seed(
     export: &export::Export,
     db: &pgmodel::PgDatabase,
     entity_by_table: &BTreeMap<String, Entity>,
+    renames: &BTreeMap<String, BTreeMap<String, String>>,
     membership_table: Option<&str>,
     tenant_entity: Option<&str>,
     bulk_threshold: usize,
@@ -892,10 +894,17 @@ fn write_seed(
             let mut cols = Vec::new();
             let mut idxs = Vec::new();
             let mut dropped = Vec::new();
+            let column_renames = renames.get(&key);
             for (i, h) in headers.iter().enumerate() {
-                if allowed.contains(h) {
+                // A renamed source column seeds under its entity name: the key
+                // `code` is seeded as `id`, a foreign key `country_code` as `country_id`.
+                let target = column_renames
+                    .and_then(|r| r.get(h))
+                    .map(String::as_str)
+                    .unwrap_or(h.as_str());
+                if allowed.contains(target) {
                     cols.push(SeedColumn {
-                        name: h.clone(),
+                        name: target.to_string(),
                         ty: seed_type_of(db, &key, h),
                     });
                     idxs.push(i);
@@ -1436,6 +1445,143 @@ create table public.users_settings (id uuid primary key, theme text not null);
             names.contains(&"users-tables"),
             "prefix group renamed: {names:?}"
         );
+    }
+
+    /// A primary key named other than `id` becomes the entity key `id` with its
+    /// values kept, a foreign key to it follows the key (`country_code` →
+    /// `country_id`), and every rename is reported. Parents loaded in the wrong
+    /// order keep their children: the key values, not a new counter, are the ids.
+    #[test]
+    fn a_non_id_primary_key_becomes_the_id_and_child_fks_follow() {
+        let tmp = tempfile::tempdir().unwrap();
+        let export_dir = tmp.path().join("export");
+        std::fs::create_dir_all(export_dir.join("data")).unwrap();
+        std::fs::write(
+            export_dir.join("schema.sql"),
+            r#"
+create table public.countries (code text not null primary key, name text not null);
+create table public.posts (id uuid primary key, country_code text not null references public.countries(code));
+create table public.lists (list_id bigint primary key, name text not null);
+create table public.rows (id bigint primary key, list_id bigint not null references public.lists(list_id), name text not null);
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            export_dir.join("data/public.countries.csv"),
+            "code,name\nDE,Germany\n",
+        )
+        .unwrap();
+        std::fs::write(
+            export_dir.join("data/public.posts.csv"),
+            "id,country_code\naaaaaaaa-0000-0000-0000-000000000001,DE\n",
+        )
+        .unwrap();
+        std::fs::write(
+            export_dir.join("data/public.lists.csv"),
+            "list_id,name\n2,second\n1,first\n",
+        )
+        .unwrap();
+        std::fs::write(
+            export_dir.join("data/public.rows.csv"),
+            "id,list_id,name\n1,2,this row is in second\n",
+        )
+        .unwrap();
+        let out_dir = tmp.path().join("app");
+        let out = run_migrate(&MigrateOptions {
+            export_dir,
+            out_dir: out_dir.clone(),
+            name: Some("acme".into()),
+            bulk_threshold: 5000,
+        })
+        .expect("a non-id primary key must migrate");
+        assert!(
+            crate::platform::questions::validate(&out.design).is_empty(),
+            "translator output must be question-free: {:?}",
+            crate::platform::questions::validate(&out.design)
+        );
+
+        let entity = |name: &str| {
+            out.design
+                .modules
+                .iter()
+                .flat_map(|m| m.entities.iter())
+                .find(|e| e.name == name)
+                .unwrap_or_else(|| panic!("{name} entity"))
+        };
+        // The source key is the entity key `id`; no synthetic id, no plain `code`.
+        let country = entity("Country");
+        assert!(
+            country
+                .fields
+                .iter()
+                .any(|f| f.name == "id" && f.field_type == FieldType::String),
+            "code must become the string key `id`"
+        );
+        assert!(!country.fields.iter().any(|f| f.name == "code"));
+        // The child's fk to the key is kept as the default relation, not lost.
+        let post = entity("Post");
+        assert!(
+            post.belongs_to
+                .iter()
+                .any(|b| b.entity == "Country" && b.fk_column() == "country_id"),
+            "country_code must become `belongs_to Country` with the column country_id"
+        );
+        assert!(!post.fields.iter().any(|f| f.name == "country_code"));
+        // `GET /countries/{id}` is generated: the primary entity of its module is
+        // served at `/{id}`, a secondary one under its table prefix.
+        assert!(
+            out.design
+                .modules
+                .iter()
+                .flat_map(|m| m.endpoints.iter())
+                .any(|e| e.operation_id == "get_country"
+                    && e.method == crate::platform::design::HttpMethod::GET
+                    && (e.path == "/{id}" || e.path == "/countries/{id}")),
+            "get_country must exist so /countries/{{id}} is served"
+        );
+
+        // Seeded values: the key values become the ids, the fk values follow them.
+        let mut inline = String::new();
+        for entry in std::fs::read_dir(out_dir.join("seed/inline")).unwrap() {
+            inline.push_str(&std::fs::read_to_string(entry.unwrap().path()).unwrap());
+        }
+        assert!(
+            inline.contains("INSERT INTO countries (id, name) VALUES ('DE', 'Germany');"),
+            "{inline}"
+        );
+        assert!(
+            inline.contains(
+                "INSERT INTO posts (id, country_id) VALUES ('aaaaaaaa-0000-0000-0000-000000000001', 'DE');"
+            ),
+            "{inline}"
+        );
+        assert!(!inline.contains("country_code"), "{inline}");
+        // Parents in the wrong order: list 2 keeps id 2, so the child (list_id 2)
+        // still points at `second`.
+        assert!(
+            inline.contains("INSERT INTO lists (id, name) VALUES (2, 'second'), (1, 'first');"),
+            "{inline}"
+        );
+        assert!(
+            inline.contains(
+                "INSERT INTO rows (id, list_id, name) VALUES (1, 2, 'this row is in second');"
+            ),
+            "{inline}"
+        );
+
+        // One report item per renamed table and per renamed fk, naming old and new.
+        let key_item = out
+            .gaps
+            .iter()
+            .find(|g| g.source == "public.countries" && g.severity == Severity::Advisory)
+            .expect("the renamed countries key is reported");
+        assert!(key_item.reason.contains("`code`") && key_item.reason.contains("`id`"));
+        assert!(out.gaps.iter().any(|g| g.source == "public.lists"
+            && g.severity == Severity::Advisory
+            && g.reason.contains("`list_id`")));
+        assert!(out.gaps.iter().any(|g| g.kind == GapKind::ForeignKey
+            && g.source == "public.posts.country_code"
+            && g.reason.contains("country_id")));
     }
 
     #[test]
