@@ -1,0 +1,139 @@
+{
+  "_note": "Tested framework entries for `jerrycan migrate --from postgres` (9 sample dumps, 2026-12-22). Data only. `marker`: a table that shows the framework. `skip`: tables of the framework; a skipped table with rows gives one item, and a table that a kept table points to is not skipped. `json_names`: `column` = the name of the column, `without_id` = a relation without `_id`, `camel` = camelCase. Four of the nine samples have no marker table, because the tool made the tables without migrations: then the user names the framework with --framework. `user` without `login`: each app has its own names, so the tool proposes a unique text column. efcore: the unique rule is on NormalizedUserName. `errors` and `time_digits` are tested only for django.",
+  "django": {
+    "marker": "django_migrations",
+    "skip": [
+      "django_*",
+      "auth_group*",
+      "auth_permission",
+      "auth_user_groups",
+      "auth_user_user_permissions",
+      "authtoken_token"
+    ],
+    "user": {
+      "table": "auth_user",
+      "login": "username",
+      "password": "password",
+      "active": "is_active"
+    },
+    "json_names": "without_id",
+    "errors": "drf",
+    "time_digits": "auto"
+  },
+  "rails": {
+    "marker": "ar_internal_metadata",
+    "skip": [
+      "schema_migrations",
+      "ar_internal_metadata",
+      "active_storage_*"
+    ],
+    "user": {
+      "table": "users",
+      "login": "email",
+      "password": "encrypted_password"
+    },
+    "json_names": "column"
+  },
+  "laravel": {
+    "marker": "migrations",
+    "marker_column": "batch",
+    "skip": [
+      "migrations",
+      "cache",
+      "cache_locks",
+      "jobs",
+      "job_batches",
+      "failed_jobs",
+      "password_reset_tokens",
+      "personal_access_tokens",
+      "sessions",
+      "permissions",
+      "roles",
+      "model_has_*",
+      "role_has_*"
+    ],
+    "user": {
+      "table": "users",
+      "login": "email",
+      "password": "password"
+    },
+    "json_names": "column"
+  },
+  "alembic": {
+    "marker": "alembic_version",
+    "skip": [
+      "alembic_version"
+    ],
+    "user": {
+      "table": "user"
+    },
+    "json_names": "column"
+  },
+  "prisma": {
+    "marker": "_prisma_migrations",
+    "skip": [
+      "_prisma_migrations",
+      "session",
+      "account",
+      "verification"
+    ],
+    "user": {
+      "table": "user",
+      "login": "email",
+      "password": "account.password"
+    },
+    "json_names": "column"
+  },
+  "drizzle": {
+    "marker": "drizzle.__drizzle_migrations",
+    "skip": [
+      "session",
+      "account",
+      "verification"
+    ],
+    "user": {
+      "table": "user",
+      "login": "email",
+      "password": "account.password"
+    },
+    "json_names": "camel"
+  },
+  "typeorm": {
+    "marker": "migrations",
+    "marker_column": "timestamp",
+    "skip": [
+      "migrations"
+    ],
+    "user": {
+      "table": "user"
+    },
+    "json_names": "column"
+  },
+  "sequelize": {
+    "marker": "SequelizeMeta",
+    "skip": [
+      "SequelizeMeta"
+    ],
+    "user": {
+      "table": "Users"
+    },
+    "json_names": "column"
+  },
+  "efcore": {
+    "marker": "__EFMigrationsHistory",
+    "skip": [
+      "__EFMigrationsHistory",
+      "AspNetRole*",
+      "AspNetUserClaims",
+      "AspNetUserLogins",
+      "AspNetUserRoles",
+      "AspNetUserTokens"
+    ],
+    "user": {
+      "table": "AspNetUsers",
+      "login": "UserName",
+      "password": "PasswordHash"
+    },
+    "json_names": "camel"
+  }
+}

@@ -1,0 +1,827 @@
+# THROWAWAY PROTOTYPE, 2026-12-22. All changes by hand between the generated Django app (after the facts, 2 of 372 equal) and the final app (372 of 372).
+# The migration design names the part of the tool that must make each change. design.json, openapi.json and the rows are not here.
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -15,7 +15,7 @@
+ edition = "2024"
+ 
+ [workspace.dependencies]
+-jerrycan = { path = "../jerrycan/crates/jerrycan", default-features = false, features = ["db", "auth"] }
++jerrycan = { path = "../jerrycan/crates/jerrycan", default-features = false, features = ["db", "auth"] }
+ tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time", "sync"] }
+ serde = { version = "1", features = ["derive"] }
+ serde_json = "1"
+--- a/crates/app/src/errors.rs
++++ b/crates/app/src/errors.rs
+@@ -1,16 +1,11 @@
+-//! AGENT-OWNED error-body mapper — create-once; `jerrycan generate` never
+-//! overwrites this file. Reshape framework-emitted errors (the auth guard's
+-//! 401, extractor 4xx, …) AND handler errors into your API's wire envelope.
++//! AGENT-OWNED error-body mapper. The old API (Django REST framework) writes `{"detail": text}`, or `{field: [text]}` for a wrong body.
+ use jerrycan::http::StatusCode;
+-use jerrycan::serde_json::Value;
++use jerrycan::serde_json::{Value, from_str, json};
+ 
+-/// Map an error's (status, stable code, message) to your wire envelope. Return
+-/// `Some(body)` to override the response body; `None` keeps jerrycan's default
+-/// `{code, message[, details]}` body. Applies to EVERY error response.
+-pub fn error_body(_status: StatusCode, _code: &str, _message: &str) -> Option<Value> {
+-    // Example — wrap every error as { "error": { code, message } }:
+-    //   Some(jerrycan::serde_json::json!({
+-    //       "error": { "code": _code, "message": _message }
+-    //   }))
+-    None
++/// A handler puts the field errors as JSON text into the message, because this function gets no details.
++pub fn error_body(_status: StatusCode, _code: &str, message: &str) -> Option<Value> {
++    if let Some(m) = message.strip_prefix("method ").and_then(|m| m.strip_suffix(" not allowed")) {
++        return Some(json!({ "detail": format!("Method \"{m}\" not allowed.") }));
++    }
++    if message.starts_with('{') { from_str(message).ok() } else { Some(json!({ "detail": message })) }
+ }
+--- a/crates/app/src/migrations.rs
++++ b/crates/app/src/migrations.rs
+@@ -19,4 +19,14 @@
+         sqlite: include_str!("../../routes/users/migrations/sqlite/0001_create_tables.sql"),
+         postgres: include_str!("../../routes/users/migrations/postgres/0001_create_tables.sql"),
+     },
++    Migration {
++        name: "users_0002_foreign_keys",
++        sqlite: include_str!("../../routes/users/migrations/sqlite/0002_foreign_keys.sql"),
++        postgres: include_str!("../../routes/users/migrations/postgres/0002_foreign_keys.sql"),
++    },
++    Migration {
++        name: "users_0003_old_rules",
++        sqlite: include_str!("../../routes/users/migrations/sqlite/0003_old_rules.sql"),
++        postgres: include_str!("../../routes/users/migrations/postgres/0003_old_rules.sql"),
++    },
+ ];
+--- a/crates/routes/tracker/migrations/postgres/0001_create_tables.sql
++++ b/crates/routes/tracker/migrations/postgres/0001_create_tables.sql
+@@ -18,7 +18,7 @@
+ 
+ CREATE UNIQUE INDEX "idx_tag_uc0" ON "tag" ("organization_id", "name");
+ 
+-CREATE TABLE "task" ( "id" bigserial NOT NULL PRIMARY KEY, "assignee_id" bigint, "parent_id" bigint, "project_id" bigint NOT NULL, "created_at" text NOT NULL, "updated_at" text NOT NULL, "title" text NOT NULL CHECK (length("title") <= 300), "status" text NOT NULL CHECK ("status" IN ('todo', 'doing', 'done')), "priority" bigint NOT NULL, "due_date" text, "estimate" text, "labels" jsonb NOT NULL, "deleted_at" text, CONSTRAINT "fk_task_parent_id" FOREIGN KEY ("parent_id") REFERENCES "task" ("id") ON DELETE SET NULL, CONSTRAINT "fk_task_project_id" FOREIGN KEY ("project_id") REFERENCES "project" ("id") ON DELETE CASCADE );
++CREATE TABLE "task" ( "id" bigserial NOT NULL PRIMARY KEY, "assignee_id" bigint, "parent_id" bigint, "project_id" bigint NOT NULL, "created_at" text NOT NULL, "updated_at" text NOT NULL, "title" text NOT NULL CHECK (length("title") <= 300), "status" text NOT NULL CHECK ("status" IN ('todo', 'doing', 'done')), "priority" bigint NOT NULL, "due_date" text, "estimate" text, "labels" jsonb NOT NULL, "deleted_at" text, CONSTRAINT "fk_task_parent_id" FOREIGN KEY ("parent_id") REFERENCES "task" ("id") ON DELETE CASCADE, CONSTRAINT "fk_task_project_id" FOREIGN KEY ("project_id") REFERENCES "project" ("id") ON DELETE CASCADE );
+ 
+ -- assignee_id: references users.id (cross-module; enforced by handlers, see schema.json)
+ CREATE INDEX "idx_task_assignee_id" ON "task" ("assignee_id");
+--- a/crates/routes/tracker/migrations/sqlite/0001_create_tables.sql
++++ b/crates/routes/tracker/migrations/sqlite/0001_create_tables.sql
+@@ -18,7 +18,7 @@
+ 
+ CREATE UNIQUE INDEX "idx_tag_uc0" ON "tag" ("organization_id", "name");
+ 
+-CREATE TABLE "task" ( "id" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "assignee_id" bigint, "parent_id" bigint, "project_id" bigint NOT NULL, "created_at" text NOT NULL, "updated_at" text NOT NULL, "title" text NOT NULL CHECK (length("title") <= 300), "status" text NOT NULL CHECK ("status" IN ('todo', 'doing', 'done')), "priority" bigint NOT NULL, "due_date" text, "estimate" text, "labels" text NOT NULL, "deleted_at" text, FOREIGN KEY ("parent_id") REFERENCES "task" ("id") ON DELETE SET NULL, FOREIGN KEY ("project_id") REFERENCES "project" ("id") ON DELETE CASCADE );
++CREATE TABLE "task" ( "id" integer NOT NULL PRIMARY KEY AUTOINCREMENT, "assignee_id" bigint, "parent_id" bigint, "project_id" bigint NOT NULL, "created_at" text NOT NULL, "updated_at" text NOT NULL, "title" text NOT NULL CHECK (length("title") <= 300), "status" text NOT NULL CHECK ("status" IN ('todo', 'doing', 'done')), "priority" bigint NOT NULL, "due_date" text, "estimate" text, "labels" text NOT NULL, "deleted_at" text, FOREIGN KEY ("parent_id") REFERENCES "task" ("id") ON DELETE CASCADE, FOREIGN KEY ("project_id") REFERENCES "project" ("id") ON DELETE CASCADE );
+ 
+ -- assignee_id: references users.id (cross-module; enforced by handlers, see schema.json)
+ CREATE INDEX "idx_task_assignee_id" ON "task" ("assignee_id");
+--- a/crates/routes/tracker/src/deps.rs
++++ b/crates/routes/tracker/src/deps.rs
+@@ -1,8 +1,35 @@
+ //! Agent-owned: module-scoped dependencies and middleware.
++use crate::handlers::check::exists;
++use jerrycan::FromRequest;
++use jerrycan::db::Db;
++use jerrycan::http::StatusCode;
+ use jerrycan::prelude::*;
++use shared::CurrentUser;
+ 
++/// The login rule of the old API. It has no 401, 409 or 422, and it reads `is_active` on each request (the guard of jerrycan reads only the token).
++struct OldRules;
++impl Middleware for OldRules {
++    fn handle<'a>(&'a self, ctx: &'a mut RequestCtx, next: Next<'a>) -> MiddlewareFuture<'a> {
++        Box::pin(async move {
++            let text = if ctx.headers().contains_key("authorization") { "Invalid username/password." } else { "Authentication credentials were not provided." };
++            let ok = match (CurrentUser::from_request(ctx).await, Dep::<Db>::from_request(ctx).await) {
++                (Ok(u), Ok(db)) => exists(&db, "SELECT 1 FROM users WHERE id = ? AND is_active", vec![u.0.id.parse::<i64>().unwrap_or(0).into()]).await.unwrap_or(false),
++                _ => false,
++            };
++            if !ok {
++                return Error::new(StatusCode::FORBIDDEN, "JC0403", text).into_response();
++            }
++            let mut res = next.run(&mut *ctx).await;
++            if matches!(res.status(), StatusCode::UNPROCESSABLE_ENTITY | StatusCode::CONFLICT) {
++                *res.status_mut() = StatusCode::BAD_REQUEST;
++            }
++            res
++        })
++    }
++}
++
+ /// Called by the tool-owned lib.rs — register module deps/middleware here;
+ /// regeneration never touches this file.
+ pub(crate) fn configure(module: Module) -> Module {
+-    module
++    module.middleware(OldRules)
+ }
+--- a/crates/routes/tracker/src/handlers/check.rs
++++ b/crates/routes/tracker/src/handlers/check.rs
+@@ -0,0 +1,160 @@
++//! Validation of a body. All field errors in one answer, with the texts of the old API (Django REST framework). By hand; the tables at the end come from facts.json.
++use jerrycan::db::sea_orm::{ConnectionTrait, Statement, Value as Sql};
++use jerrycan::db::{Db, db_error};
++use jerrycan::http::StatusCode;
++use jerrycan::prelude::*;
++use serde_json::{Map, Value, json};
++
++pub(crate) enum Kind {
++    Str { max: usize, blank: bool },
++    Dec(usize, usize),
++    Any,
++    Bool,
++    Int(i64, i64),
++    Date,
++    Time,
++    Choice(&'static [&'static str]),
++    List(usize),
++    Fk(&'static str),
++    Many(&'static str),
++}
++use Kind::*;
++/// name, kind, required, null
++pub(crate) type Spec = &'static [(&'static str, Kind, bool, bool)];
++
++/// The old API answers 400 with `{field: [text]}`. The mapper of the app gets only a text, thus the JSON goes into the message.
++pub(crate) fn refuse(body: Value) -> Error {
++    Error::new(StatusCode::BAD_REQUEST, "JC0400", body.to_string())
++}
++pub(crate) async fn exists(db: &Db, sql: &str, args: Vec<Sql>) -> Result<bool> {
++    let q = Statement::from_sql_and_values(db.conn().get_database_backend(), db.sql(sql), args);
++    Ok(db.conn().query_one(q).await.map_err(db_error)?.is_some())
++}
++
++/// The values of the known keys, or one error with the text of each wrong field. `partial`: PATCH.
++pub(crate) async fn check(db: &Db, spec: Spec, body: &Value, partial: bool) -> Result<Map<String, Value>> {
++    let Some(body) = body.as_object() else {
++        return Err(refuse(json!({"non_field_errors": [format!("Invalid data. Expected a dictionary, but got {}.", py(body))]})));
++    };
++    let (mut good, mut bad) = (Map::new(), Map::new());
++    for (name, kind, required, null) in spec {
++        let r = match body.get(*name) {
++            None if *required && !partial => Err(json!(["This field is required."])),
++            None => continue,
++            Some(Value::Null) if *null => Ok(Value::Null),
++            Some(Value::Null) => Err(json!(["This field may not be null."])),
++            Some(v) => field(db, kind, v).await?,
++        };
++        match r {
++            Ok(v) => good.insert((*name).into(), v),
++            Err(e) => bad.insert((*name).into(), e),
++        };
++    }
++    if bad.is_empty() { Ok(good) } else { Err(refuse(bad.into())) }
++}
++
++async fn field(db: &Db, kind: &Kind, v: &Value) -> Result<std::result::Result<Value, Value>> {
++    let no = |t: &str| Ok(Err(json!([t])));
++    let text = match v { Value::String(s) => s.trim().to_string(), Value::Number(n) => n.to_string(), _ => String::new() };
++    let scalar = v.is_string() || v.is_number();
++    Ok(Ok(match kind {
++        Any => v.clone(),
++        Str { .. } if !scalar => return no("Not a valid string."),
++        Str { blank: false, .. } if text.is_empty() => return no("This field may not be blank."),
++        Str { max, .. } if *max > 0 && text.chars().count() > *max => return no(&format!("Ensure this field has no more than {max} characters.")),
++        Str { .. } => text.into(),
++        Bool => match (v, text.to_lowercase().as_str()) {
++            (Value::Bool(b), _) => (*b).into(),
++            (_, "true" | "t" | "yes" | "y" | "on" | "1") => true.into(),
++            (_, "false" | "f" | "no" | "n" | "off" | "0") => false.into(),
++            _ => return no("Must be a valid boolean."),
++        },
++        Int(min, max) => match text.parse::<i64>() {
++            Err(_) => return no("A valid integer is required."),
++            Ok(n) if n < *min => return no(&format!("Ensure this value is greater than or equal to {min}.")),
++            Ok(n) if n > *max => return no(&format!("Ensure this value is less than or equal to {max}.")),
++            Ok(n) => n.into(),
++        },
++        Dec(digits, places) => {
++            let (int, frac) = text.trim_start_matches('-').split_once('.').unwrap_or((text.trim_start_matches('-'), ""));
++            if !scalar || int.is_empty() || !int.chars().chain(frac.chars()).all(|c| c.is_ascii_digit()) { return no("A valid number is required."); }
++            let int = int.trim_start_matches('0');
++            if int.len() + frac.len() > *digits { return no(&format!("Ensure that there are no more than {digits} digits in total.")); }
++            if frac.len() > *places { return no(&format!("Ensure that there are no more than {places} decimal places.")); }
++            if int.len() > digits - places { return no(&format!("Ensure that there are no more than {} digits before the decimal point.", digits - places)); }
++            text.into()
++        }
++        Date if date(&text) => text.into(),
++        Date => return no("Date has wrong format. Use one of these formats instead: YYYY-MM-DD."),
++        Time if text.len() >= 16 && text.is_char_boundary(10) && date(&text[..10]) && text.ends_with('Z') => text.into(),
++        Time => return no("Datetime has wrong format. Use one of these formats instead: YYYY-MM-DDThh:mm[:ss[.uuuuuu]][+HH:MM|-HH:MM|Z]."),
++        Choice(all) if all.contains(&text.as_str()) => text.into(),
++        Choice(_) => return no(&format!("\"{}\" is not a valid choice.", v.as_str().map_or(v.to_string(), str::to_string))),
++        List(max) => {
++            let Some(items) = v.as_array() else { return no(&format!("Expected a list of items but got type \"{}\".", py(v))) };
++            if items.is_empty() { return no("This list may not be empty."); }
++            let (mut good, mut bad) = (vec![], Map::new());
++            for (i, x) in items.iter().enumerate() {
++                match Box::pin(field(db, &Str { max: *max, blank: false }, x)).await? {
++                    Ok(x) => good.push(x),
++                    Err(e) => { bad.insert(i.to_string(), e); }
++                }
++            }
++            if !bad.is_empty() { return Ok(Err(bad.into())); }
++            good.into()
++        }
++        Fk(table) => match text.parse::<i64>() {
++            Err(_) => return no(&format!("Incorrect type. Expected pk value, received {}.", py(v))),
++            Ok(id) if exists(db, &format!("SELECT 1 FROM {table} WHERE id = ?"), vec![id.into()]).await? => id.into(),
++            Ok(id) => return no(&format!("Invalid pk \"{id}\" - object does not exist.")),
++        },
++        Many(table) => {
++            let Some(items) = v.as_array() else { return no(&format!("Expected a list of items but got type \"{}\".", py(v))) };
++            if items.is_empty() { return no("This list may not be empty."); }
++            let mut good = vec![];
++            for x in items {
++                match Box::pin(field(db, &Fk(table), x)).await? { Ok(x) => good.push(x), Err(e) => return Ok(Err(e)) }
++            }
++            good.into()
++        }
++    }))
++}
++
++fn date(s: &str) -> bool {
++    let p: Vec<u32> = s.split('-').filter_map(|x| x.parse().ok()).collect();
++    let [y, m, d] = p[..] else { return false };
++    let days = match m { 2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29, 2 => 28, 4 | 6 | 9 | 11 => 30, _ => 31 };
++    s.len() == 10 && y > 0 && (1..=12).contains(&m) && (1..=days).contains(&d)
++}
++/// The name of the Python type, which the old texts contain.
++fn py(v: &Value) -> &'static str {
++    match v { Value::Null => "NoneType", Value::Bool(_) => "bool", Value::Number(n) if n.is_f64() => "float", Value::Number(_) => "int", Value::String(_) => "str", Value::Array(_) => "list", Value::Object(_) => "dict" }
++}
++
++// From facts.json: name, kind, required, null. The order is the order of the old serializer.
++pub(crate) const PROJECT: Spec = &[
++    ("name", Str { max: 200, blank: false }, true, false),
++    ("description", Str { max: 0, blank: true }, false, false),
++    ("budget", Dec(12, 2), false, true),
++    ("settings", Any, false, false),
++    ("archived", Bool, false, false),
++    ("organization", Fk("organization"), true, false),
++    ("created_by", Fk("users"), false, true),
++];
++pub(crate) const TASK: Spec = &[
++    ("title", Str { max: 300, blank: false }, true, false),
++    ("status", Choice(&["todo", "doing", "done"]), false, false),
++    ("priority", Int(0, 32767), false, false),
++    ("due_date", Date, false, true),
++    ("estimate", Dec(6, 2), false, true),
++    ("labels", List(30), false, false),
++    ("deleted_at", Time, false, true),
++    ("project", Fk("project"), true, false),
++    ("assignee", Fk("users"), false, true),
++    ("parent", Fk("task"), false, true),
++    ("tags", Many("tag"), true, false),
++];
++pub(crate) const TAG: Spec = &[
++    ("name", Str { max: 50, blank: false }, true, false),
++    ("organization", Fk("organization"), true, false),
++];
+--- a/crates/routes/tracker/src/handlers.rs
++++ b/crates/routes/tracker/src/handlers.rs
+@@ -1,94 +1,108 @@
+-//! Handlers for `tracker` — thin: extract → call → respond.
+-//! Generated stubs return 500 until implemented.
++//! Handlers for `tracker`: the rules of the old API (Django REST framework, ModelViewSet).
++pub(crate) mod check;
+ use super::model::*;
+ use super::repo::*;
++use check::{PROJECT, TAG, TASK, check, exists, refuse};
++use jerrycan::db::Db;
++use jerrycan::http::StatusCode;
+ use jerrycan::prelude::*;
++use serde_json::{Map, Value, json};
+ use shared::CurrentUser;
+ 
+-pub(crate) async fn list_projects(repo: Dep<ProjectRepo>, user: CurrentUser) -> Result<Json<Vec<Project>>> {
+-    Ok(Json(repo.all_for_memberships(user.0.id.clone()).await?))
++/// UTC with microseconds, as the old API writes it. `now_rfc3339()` has only seconds.
++fn now() -> String {
++    let d = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
++    format!("{}.{:06}Z", now_rfc3339().trim_end_matches('Z'), d.subsec_micros())
+ }
+-
+-pub(crate) async fn create_project(repo: Dep<ProjectRepo>, user: CurrentUser, Json(body): Json<ProjectRequest>) -> Result<Created<Project>> {
+-    let project = Project { id: 0, created_by_id: body.created_by_id, organization_id: body.organization_id, created_at: now_rfc3339(), updated_at: now_rfc3339(), name: body.name, description: body.description, budget: body.budget, settings: body.settings, archived: body.archived };
+-    let id = repo.create_for_memberships(user.0.id.clone(), project.clone()).await?;
+-    Ok(Created(Project { id, ..project }))
++fn no_row(model: &str) -> Error {
++    Error::new(StatusCode::NOT_FOUND, "JC0404", format!("No {model} matches the given query."))
+ }
+-
+-pub(crate) async fn get_project(repo: Dep<ProjectRepo>, user: CurrentUser, Path(id): Path<i64>) -> Result<Json<Project>> {
+-    repo.get_for_memberships(user.0.id.clone(), id).await?.map(Json).ok_or_else(Error::not_found)
++fn key(id: &str) -> Result<i64> {
++    id.parse().map_err(|_| Error::new(StatusCode::NOT_FOUND, "JC0404", "Not found."))
+ }
+-
+-pub(crate) async fn replace_project(repo: Dep<ProjectRepo>, user: CurrentUser, Path(id): Path<i64>, Json(body): Json<ProjectUpdateRequest>) -> Result<Json<Project>> {
+-    let old = repo.get_for_memberships(user.0.id.clone(), id).await?.ok_or_else(Error::not_found)?;
+-    let project = Project { id, created_by_id: body.created_by_id, organization_id: body.organization_id, created_at: old.created_at, updated_at: old.updated_at, name: body.name, description: body.description, budget: body.budget, settings: body.settings, archived: body.archived };
+-    if repo.update_for_memberships(user.0.id.clone(), id, project.clone()).await? { Ok(Json(project)) } else { Err(Error::not_found()) }
++fn json_of<T: serde::Serialize>(row: T) -> Result<Value> {
++    serde_json::to_value(row).map_err(|e| Error::internal(e.to_string()))
+ }
+-
+-pub(crate) async fn update_project(repo: Dep<ProjectRepo>, user: CurrentUser, Path(id): Path<i64>, Json(body): Json<ProjectUpdateRequest>) -> Result<Json<Project>> {
+-    let old = repo.get_for_memberships(user.0.id.clone(), id).await?.ok_or_else(Error::not_found)?;
+-    let project = Project { id, created_by_id: body.created_by_id, organization_id: body.organization_id, created_at: old.created_at, updated_at: old.updated_at, name: body.name, description: body.description, budget: body.budget, settings: body.settings, archived: body.archived };
+-    if repo.update_for_memberships(user.0.id.clone(), id, project.clone()).await? { Ok(Json(project)) } else { Err(Error::not_found()) }
++/// One path for POST, PUT and PATCH: the defaults of a new row or the present row, then each key that the client sent.
++fn merge<T: serde::de::DeserializeOwned>(mut row: Value, sent: &Map<String, Value>) -> Result<T> {
++    sent.iter().filter(|(k, _)| *k != "tags").for_each(|(k, v)| row[k] = v.clone());
++    row["updated_at"] = now().into();
++    serde_json::from_value(row).map_err(|e| Error::unprocessable(format!("invalid JSON body: {e}")))
+ }
+-
+-pub(crate) async fn delete_project(repo: Dep<ProjectRepo>, user: CurrentUser, Path(id): Path<i64>) -> Result<NoContent> {
+-    if repo.remove_for_memberships(user.0.id.clone(), id).await? { Ok(NoContent) } else { Err(Error::not_found()) }
++/// The two values of the pair must not be in a different tag.
++async fn unique_tag(db: &Db, id: i64, t: &Tag) -> Result<()> {
++    let sql = "SELECT 1 FROM tag WHERE organization_id = ? AND name = ? AND id <> ?";
++    if exists(db, sql, vec![t.organization_id.into(), t.name.clone().into(), id.into()]).await? {
++        return Err(refuse(json!({"non_field_errors": ["The fields organization, name must make a unique set."]})));
++    }
++    Ok(())
+ }
+-
+-pub(crate) async fn list_tags(repo: Dep<TagRepo>, user: CurrentUser) -> Result<Json<Vec<Tag>>> {
+-    Ok(Json(repo.all_for_memberships(user.0.id.clone()).await?))
++async fn no_rule<T>(_: &Db, _: i64, _: &T) -> Result<()> {
++    Ok(())
+ }
+-
+-pub(crate) async fn create_tag(repo: Dep<TagRepo>, user: CurrentUser, Json(body): Json<Tag>) -> Result<Created<Tag>> {
+-    let tag = body;
+-    let id = repo.create_for_memberships(user.0.id.clone(), tag.clone()).await?;
+-    Ok(Created(Tag { id, ..tag }))
++async fn no_links<T: serde::Serialize>(_: &TaskTagRepo, _: Option<&Value>, item: T) -> Result<Value> {
++    json_of(item)
+ }
+-
+-pub(crate) async fn get_tag(repo: Dep<TagRepo>, user: CurrentUser, Path(id): Path<i64>) -> Result<Json<Tag>> {
+-    repo.get_for_memberships(user.0.id.clone(), id).await?.map(Json).ok_or_else(Error::not_found)
++/// Write the list of tags if the client sent it, then give the task with its tags.
++async fn with_tags(links: &TaskTagRepo, sent: Option<&Value>, task: Task) -> Result<Value> {
++    if let Some(ids) = sent.and_then(Value::as_array) {
++        links.set_tags(task.id, ids.iter().filter_map(Value::as_i64).collect()).await?;
++    }
++    let (tags, mut row) = (links.tags_of(task.id).await?, json_of(task)?);
++    row["tags"] = json!(tags);
++    Ok(row)
+ }
+ 
+-pub(crate) async fn replace_tag(repo: Dep<TagRepo>, user: CurrentUser, Path(id): Path<i64>, Json(body): Json<Tag>) -> Result<Json<Tag>> {
+-    let tag = Tag { id, ..body };
+-    if repo.update_for_memberships(user.0.id.clone(), id, tag.clone()).await? { Ok(Json(tag)) } else { Err(Error::not_found()) }
++macro_rules! resource {
++    ($Repo:ident, $T:ident, $spec:ident, $new:expr, $rule:ident, $links:ident, $write:ident, $create:ident, $get:ident, $replace:ident, $update:ident, $delete:ident) => {
++        pub(crate) async fn $create(repo: Dep<$Repo>, links: Dep<TaskTagRepo>, db: Dep<Db>, user: CurrentUser, Json(body): Json<Value>) -> Result<Created<Value>> {
++            let sent = check(&db, $spec, &body, false).await?;
++            let mut new: Value = $new;
++            new["created_at"] = now().into();
++            let item: $T = merge(new, &sent)?;
++            $rule(&db, 0, &item).await?;
++            let id = repo.create_for_memberships(user.0.id, item.clone()).await?;
++            Ok(Created($links(&links, sent.get("tags"), $T { id, ..item }).await?))
++        }
++        pub(crate) async fn $get(repo: Dep<$Repo>, links: Dep<TaskTagRepo>, user: CurrentUser, Path(id): Path<String>) -> Result<Json<Value>> {
++            let item = repo.get_for_memberships(user.0.id, key(&id)?).await?.ok_or_else(|| no_row(stringify!($T)))?;
++            Ok(Json($links(&links, None, item).await?))
++        }
++        async fn $write(repo: &$Repo, links: &TaskTagRepo, db: &Db, user: String, id: &str, body: &Value, partial: bool) -> Result<Json<Value>> {
++            let id = key(id)?;
++            let old = repo.get_for_memberships(user.clone(), id).await?.ok_or_else(|| no_row(stringify!($T)))?;
++            let sent = check(db, $spec, body, partial).await?;
++            let item: $T = merge(json_of(old)?, &sent)?;
++            $rule(db, id, &item).await?;
++            if !repo.update_for_memberships(user, id, item.clone()).await? { return Err(no_row(stringify!($T))); }
++            Ok(Json($links(links, sent.get("tags"), item).await?))
++        }
++        pub(crate) async fn $replace(repo: Dep<$Repo>, links: Dep<TaskTagRepo>, db: Dep<Db>, user: CurrentUser, Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
++            $write(&repo, &links, &db, user.0.id, &id, &body, false).await
++        }
++        pub(crate) async fn $update(repo: Dep<$Repo>, links: Dep<TaskTagRepo>, db: Dep<Db>, user: CurrentUser, Path(id): Path<String>, Json(body): Json<Value>) -> Result<Json<Value>> {
++            $write(&repo, &links, &db, user.0.id, &id, &body, true).await
++        }
++        pub(crate) async fn $delete(repo: Dep<$Repo>, user: CurrentUser, Path(id): Path<String>) -> Result<NoContent> {
++            if repo.remove_for_memberships(user.0.id, key(&id)?).await? { Ok(NoContent) } else { Err(no_row(stringify!($T))) }
++        }
++    };
+ }
++resource!(ProjectRepo, Project, PROJECT, json!({"description": "", "settings": {}, "archived": false}), no_rule, no_links, write_project, create_project, get_project, replace_project, update_project, delete_project);
++resource!(TagRepo, Tag, TAG, json!({}), unique_tag, no_links, write_tag, create_tag, get_tag, replace_tag, update_tag, delete_tag);
++resource!(TaskRepo, Task, TASK, json!({"status": "todo", "priority": 3, "labels": []}), no_rule, with_tags, write_task, create_task, get_task, replace_task, update_task, delete_task);
+ 
+-pub(crate) async fn update_tag(repo: Dep<TagRepo>, user: CurrentUser, Path(id): Path<i64>, Json(body): Json<Tag>) -> Result<Json<Tag>> {
+-    let tag = Tag { id, ..body };
+-    if repo.update_for_memberships(user.0.id.clone(), id, tag.clone()).await? { Ok(Json(tag)) } else { Err(Error::not_found()) }
++pub(crate) async fn list_projects(repo: Dep<ProjectRepo>, user: CurrentUser) -> Result<Json<Vec<Project>>> {
++    Ok(Json(repo.all_for_memberships(user.0.id).await?))
+ }
+-
+-pub(crate) async fn delete_tag(repo: Dep<TagRepo>, user: CurrentUser, Path(id): Path<i64>) -> Result<NoContent> {
+-    if repo.remove_for_memberships(user.0.id.clone(), id).await? { Ok(NoContent) } else { Err(Error::not_found()) }
++pub(crate) async fn list_tags(repo: Dep<TagRepo>, user: CurrentUser) -> Result<Json<Vec<Tag>>> {
++    Ok(Json(repo.all_for_memberships(user.0.id).await?))
+ }
+-
+-pub(crate) async fn list_tasks(repo: Dep<TaskRepo>, user: CurrentUser) -> Result<Json<Vec<Task>>> {
+-    Ok(Json(repo.all_for_memberships(user.0.id.clone()).await?))
+-}
+-
+-pub(crate) async fn create_task(repo: Dep<TaskRepo>, user: CurrentUser, Json(body): Json<TaskRequest>) -> Result<Created<Task>> {
+-    let task = Task { id: 0, assignee_id: body.assignee_id, parent_id: body.parent_id, project_id: body.project_id, created_at: now_rfc3339(), updated_at: now_rfc3339(), title: body.title, status: body.status, priority: body.priority, due_date: body.due_date, estimate: body.estimate, labels: body.labels, deleted_at: body.deleted_at };
+-    let id = repo.create_for_memberships(user.0.id.clone(), task.clone()).await?;
+-    Ok(Created(Task { id, ..task }))
+-}
+-
+-pub(crate) async fn get_task(repo: Dep<TaskRepo>, user: CurrentUser, Path(id): Path<i64>) -> Result<Json<Task>> {
+-    repo.get_for_memberships(user.0.id.clone(), id).await?.map(Json).ok_or_else(Error::not_found)
+-}
+-
+-pub(crate) async fn replace_task(repo: Dep<TaskRepo>, user: CurrentUser, Path(id): Path<i64>, Json(body): Json<TaskUpdateRequest>) -> Result<Json<Task>> {
+-    let old = repo.get_for_memberships(user.0.id.clone(), id).await?.ok_or_else(Error::not_found)?;
+-    let task = Task { id, assignee_id: body.assignee_id, parent_id: body.parent_id, project_id: body.project_id, created_at: old.created_at, updated_at: old.updated_at, title: body.title, status: body.status, priority: body.priority, due_date: body.due_date, estimate: body.estimate, labels: body.labels, deleted_at: body.deleted_at };
+-    if repo.update_for_memberships(user.0.id.clone(), id, task.clone()).await? { Ok(Json(task)) } else { Err(Error::not_found()) }
+-}
+-
+-pub(crate) async fn update_task(repo: Dep<TaskRepo>, user: CurrentUser, Path(id): Path<i64>, Json(body): Json<TaskUpdateRequest>) -> Result<Json<Task>> {
+-    let old = repo.get_for_memberships(user.0.id.clone(), id).await?.ok_or_else(Error::not_found)?;
+-    let task = Task { id, assignee_id: body.assignee_id, parent_id: body.parent_id, project_id: body.project_id, created_at: old.created_at, updated_at: old.updated_at, title: body.title, status: body.status, priority: body.priority, due_date: body.due_date, estimate: body.estimate, labels: body.labels, deleted_at: body.deleted_at };
+-    if repo.update_for_memberships(user.0.id.clone(), id, task.clone()).await? { Ok(Json(task)) } else { Err(Error::not_found()) }
+-}
+-
+-pub(crate) async fn delete_task(repo: Dep<TaskRepo>, user: CurrentUser, Path(id): Path<i64>) -> Result<NoContent> {
+-    if repo.remove_for_memberships(user.0.id.clone(), id).await? { Ok(NoContent) } else { Err(Error::not_found()) }
++pub(crate) async fn list_tasks(repo: Dep<TaskRepo>, links: Dep<TaskTagRepo>, user: CurrentUser) -> Result<Json<Vec<Value>>> {
++    let mut tags = std::collections::HashMap::<i64, Vec<i64>>::new();
++    for l in links.all_for_memberships(user.0.id.clone()).await? {
++        tags.entry(l.task_id).or_default().push(l.tag_id);
++    }
++    let tasks = repo.all_for_memberships(user.0.id).await?;
++    tasks.into_iter().map(|t| { let mut row = json_of(&t)?; row["tags"] = json!(tags.get(&t.id).cloned().unwrap_or_default()); Ok(row) }).collect::<Result<Vec<_>>>().map(Json)
+ }
+--- a/crates/routes/tracker/src/model.rs
++++ b/crates/routes/tracker/src/model.rs
+@@ -38,15 +38,16 @@
+         #[sea_orm(primary_key)]
+         #[serde(default)]
+         pub id: i64,
+-        #[serde(default)]
++        #[serde(default, rename = "created_by")]
+         pub created_by_id: Option<i64>,
++        #[serde(rename = "organization")]
+         pub organization_id: i64,
+         pub created_at: String,
+         pub updated_at: String,
+         #[serde(deserialize_with = "super::de_project_name")]
+         pub name: String,
+         pub description: String,
+-        #[serde(default)]
++        #[serde(default, deserialize_with = "super::decimal::<12, 2, _>")]
+         pub budget: Option<String>,
+         pub settings: Json,
+         pub archived: bool,
+@@ -59,45 +60,6 @@
+ }
+ pub use project::Model as Project;
+ 
+-/// Request body for `Project` — the wire input shape. These SERVER-OWNED fields
+-/// are omitted (the client never sends them; the server supplies each):
+-///   `created_at` (server default "now"), `updated_at` (server default "now").
+-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+-pub struct ProjectRequest {
+-    #[serde(default)]
+-    pub id: i64,
+-    #[serde(default)]
+-    pub created_by_id: Option<i64>,
+-    pub organization_id: i64,
+-    #[serde(deserialize_with = "de_project_name")]
+-    pub name: String,
+-    pub description: String,
+-    #[serde(default)]
+-    pub budget: Option<String>,
+-    pub settings: serde_json::Value,
+-    pub archived: bool,
+-}
+-
+-/// Update body for `Project` — like `ProjectRequest` but KEEPS each `default` field, which
+-/// is create-only server-owned yet settable on update (do NOT reset it here). These SERVER-OWNED fields
+-/// are still omitted (the server supplies each):
+-///   `created_at` (server-set timestamp — immutable on update), `updated_at` (server-set timestamp — immutable on update).
+-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+-pub struct ProjectUpdateRequest {
+-    #[serde(default)]
+-    pub id: i64,
+-    #[serde(default)]
+-    pub created_by_id: Option<i64>,
+-    pub organization_id: i64,
+-    #[serde(deserialize_with = "de_project_name")]
+-    pub name: String,
+-    pub description: String,
+-    #[serde(default)]
+-    pub budget: Option<String>,
+-    pub settings: serde_json::Value,
+-    pub archived: bool,
+-}
+-
+ pub mod tag {
+     use jerrycan::db::sea_orm;
+     use jerrycan::db::sea_orm::entity::prelude::*;
+@@ -109,6 +71,7 @@
+         #[sea_orm(primary_key)]
+         #[serde(default)]
+         pub id: i64,
++        #[serde(rename = "organization")]
+         pub organization_id: i64,
+         #[serde(deserialize_with = "super::de_tag_name")]
+         pub name: String,
+@@ -132,10 +95,11 @@
+         #[sea_orm(primary_key)]
+         #[serde(default)]
+         pub id: i64,
+-        #[serde(default)]
++        #[serde(default, rename = "assignee")]
+         pub assignee_id: Option<i64>,
+-        #[serde(default)]
++        #[serde(default, rename = "parent")]
+         pub parent_id: Option<i64>,
++        #[serde(rename = "project")]
+         pub project_id: i64,
+         pub created_at: String,
+         pub updated_at: String,
+@@ -146,7 +110,7 @@
+         pub priority: i64,
+         #[serde(default)]
+         pub due_date: Option<String>,
+-        #[serde(default)]
++        #[serde(default, deserialize_with = "super::decimal::<6, 2, _>")]
+         pub estimate: Option<String>,
+         pub labels: Json,
+         #[serde(default)]
+@@ -177,59 +141,6 @@
+ }
+ pub use task::Model as Task;
+ 
+-/// Request body for `Task` — the wire input shape. These SERVER-OWNED fields
+-/// are omitted (the client never sends them; the server supplies each):
+-///   `created_at` (server default "now"), `updated_at` (server default "now").
+-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+-pub struct TaskRequest {
+-    #[serde(default)]
+-    pub id: i64,
+-    #[serde(default)]
+-    pub assignee_id: Option<i64>,
+-    #[serde(default)]
+-    pub parent_id: Option<i64>,
+-    pub project_id: i64,
+-    #[serde(deserialize_with = "de_task_title")]
+-    pub title: String,
+-    #[serde(deserialize_with = "de_task_status")]
+-    pub status: String,
+-    pub priority: i64,
+-    #[serde(default)]
+-    pub due_date: Option<String>,
+-    #[serde(default)]
+-    pub estimate: Option<String>,
+-    pub labels: serde_json::Value,
+-    #[serde(default)]
+-    pub deleted_at: Option<String>,
+-}
+-
+-/// Update body for `Task` — like `TaskRequest` but KEEPS each `default` field, which
+-/// is create-only server-owned yet settable on update (do NOT reset it here). These SERVER-OWNED fields
+-/// are still omitted (the server supplies each):
+-///   `created_at` (server-set timestamp — immutable on update), `updated_at` (server-set timestamp — immutable on update).
+-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+-pub struct TaskUpdateRequest {
+-    #[serde(default)]
+-    pub id: i64,
+-    #[serde(default)]
+-    pub assignee_id: Option<i64>,
+-    #[serde(default)]
+-    pub parent_id: Option<i64>,
+-    pub project_id: i64,
+-    #[serde(deserialize_with = "de_task_title")]
+-    pub title: String,
+-    #[serde(deserialize_with = "de_task_status")]
+-    pub status: String,
+-    pub priority: i64,
+-    #[serde(default)]
+-    pub due_date: Option<String>,
+-    #[serde(default)]
+-    pub estimate: Option<String>,
+-    pub labels: serde_json::Value,
+-    #[serde(default)]
+-    pub deleted_at: Option<String>,
+-}
+-
+ pub mod task_tag {
+     use jerrycan::db::sea_orm;
+     use jerrycan::db::sea_orm::entity::prelude::*;
+@@ -450,4 +361,17 @@
+         ));
+     }
+     Ok(value)
++}
++
++/// A decimal number as text with exactly `S` digits after the point and at most `P` digits, from a JSON text or number. No float.
++pub(crate) fn decimal<'de, const P: usize, const S: usize, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
++    use serde::{Deserialize, de::Error};
++    let v: Option<serde_json::Value> = Option::deserialize(d)?;
++    let text = match v { None => return Ok(None), Some(serde_json::Value::String(s)) => s, Some(serde_json::Value::Number(n)) => n.to_string(), Some(_) => return Err(D::Error::custom("a number is necessary")) };
++    let (sign, body) = text.strip_prefix('-').map_or(("", text.as_str()), |b| ("-", b));
++    let (int, frac) = body.split_once('.').unwrap_or((body, ""));
++    if int.is_empty() || !int.chars().chain(frac.chars()).all(|c| c.is_ascii_digit()) { return Err(D::Error::custom("a number is necessary")); }
++    let int = int.trim_start_matches('0');
++    if frac.len() > S || int.len() > P - S { return Err(D::Error::custom("too many digits")); }
++    Ok(Some(format!("{sign}{}.{frac:0<S$}", if int.is_empty() { "0" } else { int })))
+ }
+--- a/crates/routes/tracker/src/repo.rs
++++ b/crates/routes/tracker/src/repo.rs
+@@ -719,6 +719,21 @@
+ // Stub handlers don't call the repo yet; remove this allow as you implement them.
+ #[allow(dead_code)]
+ impl TaskTagRepo {
++    pub async fn tags_of(&self, task_id: i64) -> Result<Vec<i64>> {
++        let rows = task_tag::Entity::find().filter(task_tag::Column::TaskId.eq(task_id)).order_by_asc(task_tag::Column::Id).all(self.db.conn()).await.map_err(db_error)?;
++        Ok(rows.into_iter().map(|l| l.tag_id).collect())
++    }
++    /// The task has exactly these tags after the call. A link that stays keeps its row, as in Django.
++    pub async fn set_tags(&self, task_id: i64, ids: Vec<i64>) -> Result<()> {
++        use sea_orm::TransactionTrait;
++        let txn = self.db.conn().begin().await.map_err(db_error)?;
++        task_tag::Entity::delete_many().filter(task_tag::Column::TaskId.eq(task_id)).filter(task_tag::Column::TagId.is_not_in(ids.clone())).exec(&txn).await.map_err(db_error)?;
++        for id in ids {
++            let sql = "INSERT INTO task_tags (task_id, tag_id, organization_id) SELECT task.id, ?, project.organization_id FROM task JOIN project ON project.id = task.project_id WHERE task.id = ? ON CONFLICT DO NOTHING";
++            txn.execute(sea_orm::Statement::from_sql_and_values(txn.get_database_backend(), self.db.sql(sql), [id.into(), task_id.into()])).await.map_err(db_error)?;
++        }
++        txn.commit().await.map_err(db_error)
++    }
+     pub async fn all(&self) -> Result<Vec<TaskTag>> {
+         task_tag::Entity::find()
+             .order_by_asc(task_tag::Column::Id)
+--- a/crates/routes/users/Cargo.toml
++++ b/crates/routes/users/Cargo.toml
+@@ -8,6 +8,11 @@
+ jerrycan.workspace = true
+ serde.workspace = true
+ serde_json.workspace = true
++tokio.workspace = true
++base64 = "0.22"
++pbkdf2 = "0.12"
++sha2 = "0.10"
++subtle = "2"
+ shared = { path = "../../shared" }
+ 
+ [dev-dependencies]
+--- a/crates/routes/users/migrations/postgres/0002_foreign_keys.sql
++++ b/crates/routes/users/migrations/postgres/0002_foreign_keys.sql
+@@ -0,0 +1,8 @@
++-- The keys between modules. The generator writes them only as comments, because each module makes its own tables.
++ALTER TABLE "project" ADD CONSTRAINT "fk_project_organization_id" FOREIGN KEY ("organization_id") REFERENCES "organization" ("id") ON DELETE CASCADE;
++ALTER TABLE "project" ADD CONSTRAINT "fk_project_created_by_id" FOREIGN KEY ("created_by_id") REFERENCES "users" ("id") ON DELETE SET NULL;
++ALTER TABLE "tag" ADD CONSTRAINT "fk_tag_organization_id" FOREIGN KEY ("organization_id") REFERENCES "organization" ("id") ON DELETE CASCADE;
++ALTER TABLE "task" ADD CONSTRAINT "fk_task_assignee_id" FOREIGN KEY ("assignee_id") REFERENCES "users" ("id") ON DELETE SET NULL;
++ALTER TABLE "comment" ADD CONSTRAINT "fk_comment_author_id" FOREIGN KEY ("author_id") REFERENCES "users" ("id") ON DELETE CASCADE;
++ALTER TABLE "auditlog" ADD CONSTRAINT "fk_auditlog_organization_id" FOREIGN KEY ("organization_id") REFERENCES "organization" ("id") ON DELETE CASCADE;
++ALTER TABLE "auditlog" ADD CONSTRAINT "fk_auditlog_actor_id" FOREIGN KEY ("actor_id") REFERENCES "users" ("id") ON DELETE SET NULL;
+--- a/crates/routes/users/migrations/postgres/0003_old_rules.sql
++++ b/crates/routes/users/migrations/postgres/0003_old_rules.sql
+@@ -0,0 +1,3 @@
++-- The rules of the old tables that the contract cannot hold: a CHECK with a range and a unique index with a condition.
++ALTER TABLE "task" ADD CONSTRAINT "prio_range" CHECK ("priority" BETWEEN 1 AND 5);
++CREATE UNIQUE INDEX "uniq_live_title" ON "task" ("project_id", "title") WHERE "deleted_at" IS NULL;
+--- a/crates/routes/users/migrations/sqlite/0002_foreign_keys.sql
++++ b/crates/routes/users/migrations/sqlite/0002_foreign_keys.sql
+@@ -0,0 +1 @@
++SELECT 1; -- SQLite has no ADD CONSTRAINT
+--- a/crates/routes/users/migrations/sqlite/0003_old_rules.sql
++++ b/crates/routes/users/migrations/sqlite/0003_old_rules.sql
+@@ -0,0 +1 @@
++SELECT 1; -- Postgres only
+--- a/crates/routes/users/src/handlers.rs
++++ b/crates/routes/users/src/handlers.rs
+@@ -1,21 +1,39 @@
+-//! Handlers for `users` — thin: extract → call → respond.
+-//! Generated stubs return 500 until implemented.
++//! Handlers for `users`. The old app has no register route, thus there is none here.
+ use super::model::*;
+ use super::repo::*;
++use jerrycan::auth::{Auth, jwt};
++use jerrycan::http::StatusCode;
+ use jerrycan::prelude::*;
++use serde_json::{Value, json};
+ 
+-pub(crate) async fn register(
+-    _repo: Dep<UserRepo>,
+-    Json(_body): Json<User>,
+-) -> Result<Created<User>> {
+-    Err(Error::internal(
+-        "register not implemented — replace this stub",
+-    ))
++#[derive(serde::Deserialize)]
++pub(crate) struct Login {
++    username: String,
++    password: String,
+ }
+ 
+-pub(crate) async fn login(
+-    _repo: Dep<UserRepo>,
+-    Json(_body): Json<User>,
+-) -> Result<Json<serde_json::Value>> {
+-    Err(Error::internal("login not implemented — replace this stub"))
++/// The default password format of Django: `pbkdf2_sha256$iterations$salt$hash`. `jerrycan::auth::verify_password` knows only argon2 and bcrypt.
++fn verify(password: &str, stored: &str) -> bool {
++    use base64::{Engine, engine::general_purpose::STANDARD};
++    use subtle::ConstantTimeEq;
++    let f: Vec<&str> = stored.split('$').collect();
++    let ["pbkdf2_sha256", n, salt, hash] = f[..] else { return jerrycan::auth::verify_password(password, stored).unwrap_or(false) };
++    let (Ok(n), Ok(want)) = (n.parse(), STANDARD.decode(hash)) else { return false };
++    let mut got = vec![0; want.len()];
++    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(password.as_bytes(), salt.as_bytes(), n, &mut got);
++    !want.is_empty() && got.ct_eq(&want).into()
++}
++
++/// An old password works. The answer is the same for an unknown user, a wrong password and a user that is not active.
++pub(crate) async fn login(repo: Dep<UserRepo>, auth: Dep<Auth>, Json(body): Json<Login>) -> Result<Json<Value>> {
++    let user: Option<User> = repo.by_username(&body.username).await?;
++    // ponytail: an unknown user answers faster than a wrong password; make one hash for it too when the login is public.
++    if let Some(u) = user.filter(|u| u.is_active) {
++        let stored = u.password_hash.clone();
++        if tokio::task::spawn_blocking(move || verify(&body.password, &stored)).await.unwrap_or(false) {
++            let exp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() + 3600;
++            return Ok(Json(json!({"token": jwt::encode(&json!({"id": u.id.to_string(), "role": "member", "exp": exp}), auth.jwt_key())?})));
++        }
++    }
++    Err(Error::new(StatusCode::UNAUTHORIZED, "JC0401", "Invalid username/password."))
+ }
+--- a/crates/routes/users/src/lib.rs
++++ b/crates/routes/users/src/lib.rs
+@@ -14,7 +14,6 @@
+     deps::configure(
+         Module::new("users")
+             .provide_dep(repo::user_repo)
+-            .route("/register", post(handlers::register))
+             .route("/login", post(handlers::login)),
+     )
+ }
+--- a/crates/routes/users/src/repo.rs
++++ b/crates/routes/users/src/repo.rs
+@@ -1,6 +1,6 @@
+ //! Data access — SeaORM over jerrycan::db (agent-owned; edit freely).
+ use jerrycan::db::sea_orm;
+-use jerrycan::db::sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait, QueryOrder};
++use jerrycan::db::sea_orm::{ActiveModelTrait, ActiveValue::Set, ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+ use jerrycan::db::{Db, db_error};
+ use jerrycan::prelude::*;
+ 
+@@ -18,6 +18,9 @@
+ // Stub handlers don't call the repo yet; remove this allow as you implement them.
+ #[allow(dead_code)]
+ impl UserRepo {
++    pub async fn by_username(&self, username: &str) -> Result<Option<User>> {
++        user::Entity::find().filter(user::Column::Username.eq(username)).one(self.db.conn()).await.map_err(db_error)
++    }
+     pub async fn all(&self) -> Result<Vec<User>> {
+         user::Entity::find()
+             .order_by_asc(user::Column::Id)
+# The repair of the 405 answer in a copy of jerrycan-core.
+--- a/crates/jerrycan-core/src/app.rs
++++ b/crates/jerrycan-core/src/app.rs
+@@ -494,7 +494,7 @@
+                 body_read_timeout: endpoint.body_read_timeout.unwrap_or(self.body_read_timeout),
+             },
+             RouteMatch::NotFound => reject(Error::not_found().into_response()),
+-            RouteMatch::MethodMissing => reject(Error::method_not_allowed().into_response()),
++            RouteMatch::MethodMissing => reject(self.method_missing(path, &parts.method)),
+             RouteMatch::Malformed => {
+                 reject(Error::bad_request("malformed percent-encoding in path").into_response())
+             }
+@@ -523,12 +523,22 @@
+         response
+     }
+ 
++    /// RFC 9110, 15.5.6: a 405 answer must have an `Allow` header.
++    fn method_missing(&self, path: &str, method: &http::Method) -> Response {
++        let mut r = Error::new(http::StatusCode::METHOD_NOT_ALLOWED, "JC0405", format!("method {method} not allowed")).into_response();
++        let allow = self.trie.methods_for(path).unwrap_or_default().iter().map(|m| m.as_str()).collect::<Vec<_>>().join(", ");
++        if let Ok(v) = allow.parse() {
++            r.headers_mut().insert(http::header::ALLOW, v);
++        }
++        r
++    }
++
+     async fn dispatch_inner(&self, parts: http::request::Parts, lane: BodyLane) -> Response {
+         let method = parts.method.clone();
+         let path = parts.uri.path().to_string();
+         match self.trie.find(&path, &method) {
+             RouteMatch::NotFound => Error::not_found().into_response(),
+-            RouteMatch::MethodMissing => Error::method_not_allowed().into_response(),
++            RouteMatch::MethodMissing => self.method_missing(&path, &method),
+             RouteMatch::Malformed => {
+                 Error::bad_request("malformed percent-encoding in path").into_response()
+             }
