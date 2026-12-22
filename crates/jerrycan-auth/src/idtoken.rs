@@ -608,6 +608,9 @@ impl HttpJwksSource {
     /// roots (same construction as [`crate::oauth::HttpTransport`], so it depends
     /// on no process-global rustls default being installed).
     pub fn new() -> Self {
+        // rustls deprecates `ring` because it has no post-quantum key exchange. The other
+        // provider adds a second native crypto stack (see the workspace `Cargo.toml`).
+        #[allow(deprecated)]
         let connector = hyper_rustls::HttpsConnectorBuilder::new()
             .with_provider_and_webpki_roots(rustls::crypto::ring::default_provider())
             .expect("ring provider supports rustls' safe default protocol versions")
