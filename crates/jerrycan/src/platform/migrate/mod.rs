@@ -120,6 +120,7 @@ fn seed_type_of(db: &pgmodel::PgDatabase, table_key: &str, col: &str) -> SeedTyp
 /// The deterministic Supabase→jerrycan pipeline (offline front-end).
 pub fn run_migrate(opts: &MigrateOptions) -> Result<MigrateOutput, String> {
     let export = export::Export::open(&opts.export_dir)?;
+    parse::reject_copy_from_stdin(&export.schema_sql)?;
     let stmts = parse::split_and_parse(&export.schema_sql);
     let db = pgmodel::PgDatabase::fold(&stmts);
     let providers = providers_from_export(&export);
