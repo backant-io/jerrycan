@@ -1,0 +1,290 @@
+--- a/crates/jerrycan-core/src/app.rs
++++ b/crates/jerrycan-core/src/app.rs
+@@ -59,6 +59,8 @@
+     /// Serve-time-only background tasks (spec: `on_serve`). They are taken off
+     /// the builder by the serve engine before `build()`; `into_test` drops them.
+     background: Vec<(&'static str, BackgroundFactory)>,
++    /// Routes that must exist after `build()` (see [`App::expect_route`]).
++    expected: Vec<(http::Method, String)>,
+ }
+ 
+ impl Default for App {
+@@ -81,6 +83,7 @@
+             write_stall_timeout: std::time::Duration::from_secs(30),
+             error_mapper: None,
+             background: Vec::new(),
++            expected: Vec::new(),
+         }
+     }
+ }
+@@ -158,6 +161,13 @@
+         self
+     }
+ 
++    /// `build()` fails when no mounted route answers `method pattern`. For an extension
++    /// that calls routes through [`crate::Internal`].
++    pub fn expect_route(mut self, method: http::Method, pattern: &str) -> Self {
++        self.expected.push((method, pattern.to_string()));
++        self
++    }
++
+     /// Mount a module at a prefix (spec §4.2).
+     pub fn mount(mut self, prefix: &str, module: Module) -> Self {
+         self.mounts.push((prefix.to_string(), module));
+@@ -247,8 +257,19 @@
+                 insert_flat(&mut trie, flat)?;
+             }
+         }
++        let absent = self.expected.iter().filter(|(m, p)| {
++            // Each value is the name of its parameter, so equal names show the wanted route.
++            let names = p.matches('{').count();
++            !matches!(trie.find(&p.replace(['{', '}'], ""), m), RouteMatch::Found { params, .. }
++                if params.len() == names && params.iter().all(|(name, value)| name == value))
++        });
++        let absent: Vec<_> = absent.map(|(m, p)| format!("{m} {p}")).collect();
++        if !absent.is_empty() {
++            let list = absent.join(", ");
++            return Err(Error::internal(format!("no route answers: {list}")));
++        }
+         Ok(BuiltApp {
+-            trie,
++            trie: Arc::new(trie),
+             app_env,
+             overrides: Arc::new(HashMap::new()),
+             security_headers: self.security_headers,
+@@ -316,7 +337,7 @@
+ 
+ /// The frozen, immutable runtime form. Cheap to share across connections.
+ pub struct BuiltApp {
+-    pub(crate) trie: Trie,
++    pub(crate) trie: Arc<Trie>,
+     /// App-level providers only (those registered via `App::provide`/`provide_dep`).
+     /// Module-scoped providers live per-endpoint in the trie and are deliberately
+     /// absent here — `task_context` resolves against this app-level env alone.
+@@ -524,6 +545,48 @@
+     }
+ 
+     async fn dispatch_inner(&self, parts: http::request::Parts, lane: BodyLane) -> Response {
++        Routes {
++            trie: self.trie.clone(),
++            overrides: self.overrides.clone(),
++            handler_timeout: self.handler_timeout,
++        }
++        .run(parts, lane)
++        .await
++    }
++}
++
++/// The routing half of a built app. `dispatch` and [`crate::Internal`] run on it.
++#[derive(Clone)]
++pub(crate) struct Routes {
++    trie: Arc<Trie>,
++    overrides: Arc<HashMap<TypeId, AnyArc>>,
++    handler_timeout: std::time::Duration,
++}
++
++impl Routes {
++    /// The checks that `serve` makes before a handler runs. `params`: a path value can have
++    /// the name of a fixed route (`/leads/import`). Then the router finds other parameters.
++    pub(crate) fn admit(
++        &self,
++        parts: &http::request::Parts,
++        params: &[(String, String)],
++        body: usize,
++    ) -> Result<()> {
++        match self.trie.find(parts.uri.path(), &parts.method) {
++            RouteMatch::Found { endpoint, .. } if body > endpoint.body_limit.unwrap_or(BODY_LIMIT) => {
++                Err(Error::payload_too_large())
++            }
++            RouteMatch::Found { params: found, .. }
++                if found.len() == params.len() && params.iter().all(|p| found.contains(p)) =>
++            {
++                Ok(())
++            }
++            RouteMatch::MethodMissing => Err(Error::method_not_allowed()),
++            _ => Err(Error::not_found()),
++        }
++    }
++
++    pub(crate) async fn run(&self, parts: http::request::Parts, lane: BodyLane) -> Response {
+         let method = parts.method.clone();
+         let path = parts.uri.path().to_string();
+         match self.trie.find(&path, &method) {
+@@ -533,8 +596,6 @@
+                 Error::bad_request("malformed percent-encoding in path").into_response()
+             }
+             RouteMatch::Found { endpoint, params } => {
+-                // Per-route override of the app-global handler budget (#111); the
+-                // route's `.handler_timeout(..)` wins, else the app default.
+                 let budget = endpoint.handler_timeout.unwrap_or(self.handler_timeout);
+                 let mut ctx = RequestCtx::with_lane(
+                     parts,
+@@ -542,6 +603,7 @@
+                     DepResolver::new(endpoint.env.clone(), self.overrides.clone()),
+                 );
+                 ctx.params = params;
++                ctx.routes = Some((self.clone(), std::time::Instant::now() + budget));
+                 let handler: &BoxHandlerFn = endpoint
+                     .methods
+                     .get(&method)
+--- a/crates/jerrycan-core/src/extract.rs
++++ b/crates/jerrycan-core/src/extract.rs
+@@ -40,6 +40,9 @@
+     /// True only for a [`TaskContext`](crate::dep::TaskContext): resolution runs
+     /// outside an HTTP request, so HTTP-coupled extractors reject with JC1003.
+     pub(crate) is_task: bool,
++    /// The routes of this app and the end of the time budget, so a handler can run
++    /// another route (see `Internal`).
++    pub(crate) routes: Option<(crate::app::Routes, std::time::Instant)>,
+ }
+ 
+ impl RequestCtx {
+@@ -63,6 +66,7 @@
+             params: Vec::new(),
+             deps,
+             is_task: false,
++            routes: None,
+         }
+     }
+ 
+--- a/crates/jerrycan-core/src/internal.rs
++++ b/crates/jerrycan-core/src/internal.rs
+@@ -0,0 +1,120 @@
++//! Run another route of this app in the same process, as the same caller.
++use crate::app::Routes;
++use crate::error::{Error, Result};
++use crate::extract::{BodyLane, ClientAddr, FromRequest, RequestCtx};
++use crate::response::ErrorParts;
++use bytes::Bytes;
++use http::header;
++use http_body_util::BodyExt;
++use std::time::Instant;
++
++/// Extract this in a handler to call a sibling route. The call carries the headers
++/// and the client address of the outer request, so the target route runs its own
++/// middleware, guards, extractors and handler for the same caller.
++#[derive(Clone)]
++pub struct Internal {
++    routes: Routes,
++    deadline: Instant,
++    headers: http::HeaderMap,
++    peer: Option<ClientAddr>,
++}
++
++impl FromRequest for Internal {
++    async fn from_request(ctx: &mut RequestCtx) -> Result<Self> {
++        let (routes, deadline) = ctx.routes.clone().ok_or_else(Error::task_context)?;
++        let mut headers = ctx.parts.headers.clone();
++        for h in [
++            header::CONTENT_LENGTH,
++            header::TRANSFER_ENCODING,
++            header::UPGRADE,
++            header::CONNECTION,
++        ] {
++            headers.remove(h);
++        }
++        let json = http::HeaderValue::from_static("application/json");
++        headers.insert(header::CONTENT_TYPE, json);
++        Ok(Internal {
++            routes,
++            deadline,
++            headers,
++            peer: ctx.parts.extensions.get().copied(),
++        })
++    }
++}
++
++impl Internal {
++    /// The time at which the outer handler gets its 503.
++    pub fn deadline(&self) -> Instant {
++        self.deadline
++    }
++
++    /// Run the route `method pattern` (`/leads/{id}`) with these values. A 2xx gives its
++    /// headers and body. An error comes back as the [`Error`] that the route made,
++    /// before `map_error_body` changes it. The body limit of the route applies.
++    pub async fn call(
++        &self,
++        method: http::Method,
++        pattern: &str,
++        params: &[(String, String)],
++        query: &[(String, String)],
++        body: Bytes,
++    ) -> Result<(http::HeaderMap, Bytes)> {
++        let mut uri = pattern.to_string();
++        for (name, value) in params {
++            // The router drops an empty segment: this would reach a different route.
++            if value.is_empty() {
++                return Err(Error::unprocessable(format!("`{name}` must not be empty")));
++            }
++            uri = uri.replacen(&format!("{{{name}}}"), &encode(value), 1);
++        }
++        if !query.is_empty() {
++            let q = serde_urlencoded::to_string(query)
++                .map_err(|_| Error::bad_request("bad query"))?;
++            uri = format!("{uri}?{q}");
++        }
++        let request = http::Request::builder().method(method).uri(uri).body(());
++        let request = request.map_err(|_| Error::bad_request("bad path"))?;
++        let mut parts = request.into_parts().0;
++        parts.headers = self.headers.clone();
++        if let Some(peer) = self.peer {
++            parts.extensions.insert(peer);
++        }
++        self.routes.admit(&parts, params, body.len())?;
++        // Its own task, as in `serve`: a panic is a 500 of this call only. A `JoinSet`
++        // stops the call when the outer request stops.
++        let (routes, mut task) = (self.routes.clone(), tokio::task::JoinSet::new());
++        task.spawn(async move { routes.run(parts, BodyLane::Buffered(body)).await });
++        let Some(Ok(response)) = task.join_next().await else {
++            return Err(Error::internal("handler panicked"));
++        };
++        let (head, body) = response.into_parts();
++        let body = body.collect().await;
++        let body = body.map_err(|_| Error::internal("body failed"))?.to_bytes();
++        let error = head.extensions.get::<ErrorParts>();
++        if error.is_none() && head.status.is_success() {
++            return Ok((head.headers, body));
++        }
++        let json: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
++        let e = match error {
++            Some(p) => Error::new(head.status, p.code, p.message.clone()),
++            None => Error::new(head.status, "HTTP", format!("status {}", head.status)),
++        };
++        Err(match json.get("details") {
++            Some(d) => e.with_details(d.clone()),
++            None => e,
++        })
++    }
++}
++
++/// Percent-encode one path segment.
++fn encode(value: &str) -> String {
++    let mut out = String::new();
++    for b in value.bytes() {
++        if b.is_ascii_alphanumeric() || b"-_~".contains(&b) {
++            out.push(b as char);
++        } else {
++            out.push_str(&format!("%{b:02X}"));
++        }
++    }
++    out
++}
+--- a/crates/jerrycan-core/src/lib.rs
++++ b/crates/jerrycan-core/src/lib.rs
+@@ -10,6 +10,7 @@
+ pub mod error;
+ pub mod extract;
+ pub mod handler;
++pub mod internal;
+ pub mod middleware;
+ pub mod module;
+ pub mod multipart;
+@@ -25,6 +26,7 @@
+ pub use error::{Error, Result};
+ pub use extract::{FromRequest, Headers, Path, PathParams, Query, RawBody, RequestCtx};
+ pub use handler::Handler;
++pub use internal::Internal;
+ pub use middleware::{Middleware, MiddlewareFuture, Next};
+ pub use module::Module;
+ pub use multipart::Multipart;
