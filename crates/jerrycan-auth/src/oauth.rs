@@ -404,6 +404,9 @@ impl HttpTransport {
     /// Mozilla roots; `https_or_http` lets the same client reach the localhost mock
     /// over plain HTTP.
     pub fn new() -> Self {
+        // rustls deprecates `ring` because it has no post-quantum key exchange. The other
+        // provider adds a second native crypto stack (see the workspace `Cargo.toml`).
+        #[allow(deprecated)]
         let connector = hyper_rustls::HttpsConnectorBuilder::new()
             .with_provider_and_webpki_roots(rustls::crypto::ring::default_provider())
             .expect("ring provider supports rustls' safe default protocol versions")

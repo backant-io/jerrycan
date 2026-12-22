@@ -165,6 +165,9 @@ impl S3Store {
             std::env::var("AWS_ACCESS_KEY_ID").ok(),
             std::env::var("AWS_SECRET_ACCESS_KEY").ok(),
         )?;
+        // rustls deprecates `ring` because it has no post-quantum key exchange. The other
+        // provider adds a second native crypto stack (see the workspace `Cargo.toml`).
+        #[allow(deprecated)]
         let connector = hyper_rustls::HttpsConnectorBuilder::new()
             .with_provider_and_webpki_roots(rustls::crypto::ring::default_provider())
             .expect("ring provider supports rustls' safe default protocol versions")

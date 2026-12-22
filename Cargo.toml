@@ -83,10 +83,10 @@ hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
 # via the `ring` provider + `webpki-roots` bundled roots — no openssl, no
 # native-certs. `client-legacy` gives the high-level `hyper_util` client.
 hyper-rustls = { version = "0.27", default-features = false, features = ["http1", "ring", "webpki-tokio", "tls12"] }
-webpki-roots = "1"
+webpki-roots = "1.0.10"
 # Direct handle on rustls only to pick the `ring` crypto provider explicitly
 # (so the OAuth client never depends on a process-global default being installed).
-rustls = { version = "0.23", default-features = false, features = ["ring", "tls12"] }
+rustls = { version = "0.23.46", default-features = false, features = ["ring", "tls12"] }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
@@ -101,7 +101,9 @@ futures-core = "0.3"
 # has no inherent send/next in 0.30). `sink` adds SinkExt on top of the default std set.
 futures-util = { version = "0.3", default-features = false, features = ["std", "sink"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# The minimum versions of `serde_json`, `rustls` and `webpki-roots` are the first
+# versions that `cargo audit` accepts. An app with an old lock file gets them too.
+serde_json = "1.0.157"
 serde_urlencoded = "0.7"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }

@@ -38,6 +38,13 @@
 - **`Cargo.lock`: `chacha20` 0.10.1 → 0.10.2.** The 0.10.1 release was yanked upstream (transitive via
   `rand → tungstenite → jerrycan-realtime`) and `deny.toml`'s `yanked = "deny"` correctly failed every PR until the
   bump. `jerrycan-auth`'s separate `chacha20 0.9.1` line is unaffected.
+- **A new app with a database passes `jerrycan check` again (#319).** RUSTSEC-2026-0459 (the SQLite in
+  `libsqlite3-sys` 0.30.1) made the audit and deny steps fail in each such app. The repaired version needs sqlx 0.9 and
+  sea-orm 2.0, which break the API, so it comes with 0.8.0. Until then, `deny.toml` and `.cargo/audit.toml` have an
+  exception with its reason and its end date. An existing app must add `"RUSTSEC-2026-0459"` to the two `ignore` lists.
+- **All dependencies are updated.** The other 10 advisories that `cargo audit` reported are gone. The minimum versions
+  of `serde_json`, `rustls` and `webpki-roots` are now the repaired versions, so an app with an old `Cargo.lock` gets
+  them with the update.
 
 ## 0.7.30 — 2026-08-10
 

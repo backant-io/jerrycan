@@ -6,4 +6,9 @@ ignore = [
     # ever enables — it is never compiled into any artifact (cargo tree -i rsa
     # is empty). Re-evaluate when sqlx ships a fixed rsa.
     "RUSTSEC-2023-0071",
+    # SQLite before 3.54.0 (libsqlite3-sys, through sqlx 0.8): an attacker who can
+    # write the database file and its `-wal` file can make a query return memory that
+    # was not initialized. No sqlx 0.8 release accepts the repaired libsqlite3-sys.
+    # Remove this entry with jerrycan 0.8 (sqlx 0.9), at the latest on 2027-03-31.
+    "RUSTSEC-2026-0459",
 ]
